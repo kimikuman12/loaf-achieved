@@ -1,361 +1,447 @@
 #!/usr/bin/env python3
-"""Loaf Achieved — a flour-dusted robot proudly holding its first sourdough.
+"""Loaf Achieved - a proud teal robot holding an oversized sourdough.
 
-Drawn entirely with PIL primitives (supersampled 3x, then downscaled) so the
-entry is a single self-contained program: it writes entry.png (1024x1024)
-into MAKEFUN_OUTPUT_DIR, falling back to ./out when the variable is unset.
-
-Composition notes (the joke, readable at thumbnail size):
-  * the loaf is wider than the robot and droops over its hands like it is
-    melting — the robot is beaming anyway;
-  * a white flour handprint sits squarely on its chest, proof of work;
-  * a tilted chef hat, flour speckles everywhere, one foot skidding out
-    from under the weight, and two curls of steam shaped like applause.
+Pure Python standard library only (no PIL / numpy): a small deterministic
+scanline rasterizer (ellipses, polygons, rounded rects, capsule strokes)
+renders at 2x supersampling, box-downsamples, and writes entry.png with a
+hand-rolled PNG encoder (zlib + struct).
 """
+
 import math
 import os
-import random
+import struct
+import zlib
 
-from PIL import Image, ImageDraw, ImageFilter
+SIZE = 1024          # final image is SIZE x SIZE
+SS = 2               # supersampling factor
+W = SIZE * SS
+H = SIZE * SS
 
-S = 3                      # supersample factor
-W = H = 1024               # final size (<= 1024x1024 per the brief)
-
-# palette — warm bakery, storybook outlines
-INK = (74, 44, 26)         # dark cocoa outline
-CREAM = (250, 238, 214)
-ENAMEL = (246, 231, 199)   # robot head
-TEAL = (79, 125, 122)      # robot body
-TEAL_DK = (56, 94, 93)
-TEAL_LT = (112, 158, 152)
-SCREEN = (52, 44, 48)      # face screen
-AMBER = (255, 183, 77)     # eyes / lamp glow
-BLUSH = (240, 140, 120)
-CRUST = (196, 116, 52)     # sourdough crust
-CRUST_DK = (158, 82, 34)
-CRUST_LT = (232, 164, 92)
-CRUMB = (250, 226, 178)    # pale scoring slashes
-FLOUR = (255, 252, 244)
-
-
-def sc(v):
-    return v * S
-
-
-def box(x0, y0, x1, y1):
-    return [sc(x0), sc(y0), sc(x1), sc(y1)]
-
-
-def lerp(a, b, t):
-    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+# ---------------------------------------------------------------- palette
+CREAM      = (247, 232, 201)   # warm bakery background
+CREAM_HI   = (252, 242, 219)
+CREAM_LO   = (240, 216, 176)
+HALO       = (250, 238, 210)
+SHADOW     = (232, 205, 162)
+INK        = (23, 55, 54)      # thick outline colour
+TEAL       = (47, 168, 160)
+TEAL_DARK  = (32, 133, 128)
+TEAL_DEEP  = (23, 73, 79)      # face screen
+TEAL_PALE  = (140, 216, 207)
+ORANGE     = (238, 138, 60)
+ORANGE_DK  = (204, 105, 38)
+WHITE      = (255, 253, 248)
+FLOUR      = (255, 251, 240)
+CHEEK      = (244, 150, 138)
+CRUST      = (201, 118, 46)    # sourdough crust
+CRUST_DK   = (160, 86, 30)
+CRUST_HI   = (226, 156, 76)
+SCORE      = (250, 226, 182)   # pale scored slash
+STEAM      = (255, 255, 255)
+STEAM_EDGE = (214, 200, 178)
 
 
-def capsule(d, p0, p1, width, fill):
-    d.line([sc(p0[0]), sc(p0[1]), sc(p1[0]), sc(p1[1])],
-           fill=fill, width=int(sc(width)))
-    r = width / 2
-    for x, y in (p0, p1):
-        d.ellipse(box(x - r, y - r, x + r, y + r), fill=fill)
+# ---------------------------------------------------------------- canvas
+class Canvas:
+    """RGB framebuffer with scanline span fills. Coordinates are given in
+    final-image (1024) space and scaled by SS internally."""
+
+    def __init__(self):
+        self.buf = bytearray(W * H * 3)
+        self._bytes = {}
+
+    def _cb(self, color):
+        b = self._bytes.get(color)
+        if b is None:
+            b = bytes(color)
+            self._bytes[color] = b
+        return b
+
+    def span(self, y, x0, x1, color):
+        """Fill one internal-resolution row span [x0, x1)."""
+        if y < 0 or y >= H:
+            return
+        if x0 < 0:
+            x0 = 0
+        if x1 > W:
+            x1 = W
+        if x1 <= x0:
+            return
+        i = (y * W + x0) * 3
+        self.buf[i:i + (x1 - x0) * 3] = self._cb(color) * (x1 - x0)
+
+    def gradient_bg(self, top, bottom):
+        for y in range(H):
+            t = y / (H - 1)
+            c = tuple(int(top[i] + (bottom[i] - top[i]) * t + 0.5)
+                      for i in range(3))
+            self.span(y, 0, W, c)
+
+    # -- shapes (1024-space inputs) --------------------------------------
+    def ellipse(self, cx, cy, rx, ry, color, rot=0.0):
+        cx, cy, rx, ry = cx * SS, cy * SS, rx * SS, ry * SS
+        if rot == 0.0:
+            y0 = int(math.floor(cy - ry))
+            y1 = int(math.ceil(cy + ry))
+            for y in range(y0, y1 + 1):
+                dy = (y + 0.5 - cy) / ry
+                if dy * dy >= 1.0:
+                    continue
+                dx = rx * math.sqrt(1.0 - dy * dy)
+                self.span(y, int(math.floor(cx - dx)),
+                          int(math.ceil(cx + dx)), color)
+            return
+        # rotated ellipse: solve the quadratic per scanline
+        ca, sa = math.cos(rot), math.sin(rot)
+        ext = math.sqrt((rx * ca) ** 2 + (ry * sa) ** 2)
+        yext = math.sqrt((rx * sa) ** 2 + (ry * ca) ** 2)
+        # A x^2 + B x + C = 0 in offset coords (u = x-cx, v = y-cy)
+        a = (ca / rx) ** 2 + (sa / ry) ** 2
+        for y in range(int(math.floor(cy - yext)),
+                       int(math.ceil(cy + yext)) + 1):
+            v = y + 0.5 - cy
+            b = 2.0 * v * ca * sa * (1.0 / rx ** 2 - 1.0 / ry ** 2)
+            c = (sa * v / rx) ** 2 + (ca * v / ry) ** 2 - 1.0
+            disc = b * b - 4.0 * a * c
+            if disc < 0:
+                continue
+            sq = math.sqrt(disc)
+            u0 = (-b - sq) / (2.0 * a)
+            u1 = (-b + sq) / (2.0 * a)
+            self.span(y, int(math.floor(cx + u0)),
+                      int(math.ceil(cx + u1)), color)
+        _ = ext
+
+    def circle(self, cx, cy, r, color):
+        self.ellipse(cx, cy, r, r, color)
+
+    def polygon(self, pts, color):
+        pts = [(x * SS, y * SS) for x, y in pts]
+        ys = [p[1] for p in pts]
+        y0 = int(math.floor(min(ys)))
+        y1 = int(math.ceil(max(ys)))
+        n = len(pts)
+        for y in range(y0, y1 + 1):
+            yc = y + 0.5
+            xs = []
+            for i in range(n):
+                x1, yy1 = pts[i]
+                x2, yy2 = pts[(i + 1) % n]
+                if (yy1 <= yc < yy2) or (yy2 <= yc < yy1):
+                    xs.append(x1 + (yc - yy1) * (x2 - x1) / (yy2 - yy1))
+            xs.sort()
+            for i in range(0, len(xs) - 1, 2):
+                self.span(y, int(math.floor(xs[i])),
+                          int(math.ceil(xs[i + 1])), color)
+
+    def rounded_rect(self, x0, y0, x1, y1, r, color, rot=0.0, pivot=None):
+        pts = []
+        corners = [(x1 - r, y0 + r, -90), (x1 - r, y1 - r, 0),
+                   (x0 + r, y1 - r, 90), (x0 + r, y0 + r, 180)]
+        for cx, cy, a0 in corners:
+            for k in range(9):
+                a = math.radians(a0 + k * 11.25)
+                pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+        if rot:
+            px, py = pivot
+            ca, sa = math.cos(rot), math.sin(rot)
+            pts = [(px + (x - px) * ca - (y - py) * sa,
+                    py + (x - px) * sa + (y - py) * ca) for x, y in pts]
+        self.polygon(pts, color)
+
+    def capsule(self, p1, p2, width, color):
+        """Thick line segment: stamp circles along it."""
+        x1, y1 = p1
+        x2, y2 = p2
+        dist = math.hypot(x2 - x1, y2 - y1)
+        step = max(1.5, width / 5.0)
+        n = max(1, int(dist / step))
+        for i in range(n + 1):
+            t = i / n
+            self.circle(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t,
+                        width / 2.0, color)
+
+    def polyline(self, pts, width, color):
+        for i in range(len(pts) - 1):
+            self.capsule(pts[i], pts[i + 1], width, color)
+
+    def arc(self, cx, cy, r, a0, a1, width, color):
+        """Thick arc; angles in degrees, 0 = +x, positive clockwise (y down)."""
+        steps = max(8, int(abs(a1 - a0) / 4))
+        prev = None
+        for i in range(steps + 1):
+            a = math.radians(a0 + (a1 - a0) * i / steps)
+            p = (cx + r * math.cos(a), cy + r * math.sin(a))
+            if prev is not None:
+                self.capsule(prev, p, width, color)
+            prev = p
 
 
-def polyline(d, pts, width, fill):
-    for a, b in zip(pts, pts[1:]):
-        capsule(d, a, b, width, fill)
-
-
-def bezier(p0, p1, p2, p3, n=28):
+# ---------------------------------------------------------------- helpers
+def bezier(p0, p1, p2, p3, n=40):
     pts = []
     for i in range(n + 1):
         t = i / n
-        u = 1 - t
-        pts.append((u**3 * p0[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t**3 * p3[0],
-                    u**3 * p0[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t**3 * p3[1]))
+        u = 1.0 - t
+        x = (u ** 3 * p0[0] + 3 * u * u * t * p1[0]
+             + 3 * u * t * t * p2[0] + t ** 3 * p3[0])
+        y = (u ** 3 * p0[1] + 3 * u * u * t * p1[1]
+             + 3 * u * t * t * p2[1] + t ** 3 * p3[1])
+        pts.append((x, y))
     return pts
 
 
-def sparkle(d, cx, cy, r, fill):
-    pts = []
-    for i in range(8):
-        ang = math.pi / 4 * i - math.pi / 2
-        rad = r if i % 2 == 0 else r * 0.34
-        pts.append((sc(cx + rad * math.cos(ang)), sc(cy + rad * math.sin(ang))))
-    d.polygon(pts, fill=fill)
+def rotate_pts(pts, pivot, ang):
+    px, py = pivot
+    ca, sa = math.cos(ang), math.sin(ang)
+    return [(px + (x - px) * ca - (y - py) * sa,
+             py + (x - px) * sa + (y - py) * ca) for x, y in pts]
 
 
-def steam_curl(base, img, x, y, height, lean, width=13):
-    """A soft S-curl of steam, drawn on its own layer and blurred."""
-    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
-    pts = []
-    for i in range(41):
-        t = i / 40
-        px = x + lean * math.sin(t * math.pi * 1.6) * (0.4 + 0.6 * t)
-        py = y - height * t
-        pts.append((px, py))
-    for a, b in zip(pts, pts[1:]):
-        t = (y - a[1]) / height
-        capsule(d, a, b, width * (1 - 0.45 * t), (255, 250, 238, int(215 * (1 - t * 0.75))))
-    layer = layer.filter(ImageFilter.GaussianBlur(sc(3)))
-    base.alpha_composite(layer)
+class Rng:
+    """Deterministic LCG so every render is byte-identical."""
+    def __init__(self, seed=20261214):
+        self.s = seed
+
+    def next(self):
+        self.s = (self.s * 1103515245 + 12345) & 0x7FFFFFFF
+        return self.s / 0x7FFFFFFF
+
+    def range(self, lo, hi):
+        return lo + (hi - lo) * self.next()
 
 
-def background(img):
-    d = ImageDraw.Draw(img)
-    top, mid, bot = (252, 231, 196), (246, 205, 155), (222, 158, 104)
-    for y in range(H):
-        t = y / H
-        c = lerp(top, mid, t * 2) if t < 0.5 else lerp(mid, bot, (t - 0.5) * 2)
-        d.line([0, sc(y), sc(W), sc(y)], fill=c, width=S)
-    # big soft arch of window light behind the robot (negative space)
-    glow = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    gd = ImageDraw.Draw(glow)
-    for i in range(26, 0, -1):
-        r = 300 + i * 9
-        gd.ellipse(box(512 - r, 500 - r * 1.08, 512 + r, 500 + r * 1.08),
-                   fill=(255, 244, 214, 7))
-    gd.ellipse(box(512 - 308, 500 - 333, 512 + 308, 500 + 333),
-               fill=(255, 246, 220, 90))
-    img.alpha_composite(glow.filter(ImageFilter.GaussianBlur(sc(6))))
-    d = ImageDraw.Draw(img)
-    # faint arch outline, like a bakery window frame
-    d.arc(box(512 - 322, 500 - 348, 512 + 322, 500 + 348), 180, 360,
-          fill=(196, 138, 88), width=int(sc(5)))
-    capsule(d, (190, 498), (190, 852), 5, (196, 138, 88))
-    capsule(d, (834, 498), (834, 852), 5, (196, 138, 88))
-    # two pendant lamps, small, in the upper corners
-    for cx in (128, 896):
-        capsule(d, (cx, 0), (cx, 92), 5, INK)
-        d.polygon([(sc(cx - 44), sc(140)), (sc(cx + 44), sc(140)),
-                   (sc(cx + 18), sc(92)), (sc(cx - 18), sc(92))],
-                  fill=(150, 84, 52), outline=INK, width=int(sc(4)))
-        d.ellipse(box(cx - 15, 132, cx + 15, 162), fill=AMBER, outline=INK,
-                  width=int(sc(4)))
-    # floor + soft contact shadow
-    d.ellipse(box(140, 838, 884, 972), fill=(205, 138, 84))
-    sh = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    ImageDraw.Draw(sh).ellipse(box(252, 862, 772, 946), fill=(90, 48, 24, 110))
-    img.alpha_composite(sh.filter(ImageFilter.GaussianBlur(sc(10))))
+# ---------------------------------------------------------------- scene
+def draw(cv):
+    rng = Rng()
 
-
-def loaf(img):
-    """The oversized, drooping sourdough — wider than the robot."""
-    d = ImageDraw.Draw(img)
-    # silhouette: a tall domed boule whose ends droop past the hands,
-    # the left end hanging lower than the right (it is winning)
-    pts = []
-    pts += bezier((212, 806), (188, 700), (252, 596), (368, 562))   # left flank
-    pts += bezier((368, 562), (448, 536), (580, 536), (660, 564))   # dome
-    pts += bezier((660, 564), (772, 600), (834, 692), (816, 782))   # right flank
-    pts += bezier((816, 782), (742, 756), (640, 732), (512, 734))   # underside R
-    pts += bezier((512, 734), (386, 736), (286, 766), (212, 806))   # underside L
-    d.polygon([(sc(x), sc(y)) for x, y in pts], fill=CRUST,
-              outline=INK, width=int(sc(7)))
-    # baked gradient: darker base band, glowing top
-    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    ld = ImageDraw.Draw(layer)
-    ld.ellipse(box(220, 620, 804, 900), fill=CRUST_DK + (120,))
-    ld.ellipse(box(290, 500, 734, 720), fill=CRUST_LT + (150,))
-    mask = Image.new("L", img.size, 0)
-    ImageDraw.Draw(mask).polygon([(sc(x), sc(y)) for x, y in pts], fill=255)
-    img.paste(Image.alpha_composite(img.convert("RGBA"), layer).convert("RGB"),
-              (0, 0), mask)
-    d = ImageDraw.Draw(img)
-    d.line([(sc(x), sc(y)) for x, y in pts + [pts[0]]], fill=INK,
-           width=int(sc(7)), joint="curve")
-    # flour dusting across the top
-    rng = random.Random(7)
-    dust = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    dd = ImageDraw.Draw(dust)
-    for _ in range(90):
-        x = rng.gauss(512, 175)
-        y = 592 + rng.gauss(0, 26) + 72 * ((x - 512) / 318) ** 2
-        r = rng.uniform(6, 26)
-        dd.ellipse(box(x - r, y - r * 0.45, x + r, y + r * 0.45),
-                   fill=FLOUR + (rng.randint(36, 105),))
-    dust.putalpha(dust.split()[3].point(lambda a: a))
-    img.paste(Image.alpha_composite(img.convert("RGBA"), dust).convert("RGB"),
-              (0, 0), mask)
-    d = ImageDraw.Draw(img)
-    # three pale scoring slashes, curved leaf shapes opening like a grin
-    for cx, cy in ((368, 640), (512, 614), (656, 640)):
-        slash = bezier((cx - 56, cy + 30), (cx - 26, cy - 14),
-                       (cx + 24, cy - 30), (cx + 56, cy - 22), n=20)
-        for i, (a, b) in enumerate(zip(slash, slash[1:])):
-            taper = math.sin(math.pi * (i + 0.5) / len(slash))
-            capsule(d, a, b, 6 + 26 * taper, CRUMB)
-        lip = [(x, y + 20) for x, y in slash[3:-3]]
-        polyline(d, lip, 6, CRUST_DK)
-    # crackle speckles on the crust
+    # background: warm cream, halo disc, floor shadow, flour specks
+    cv.gradient_bg(CREAM_HI, CREAM_LO)
+    cv.circle(512, 505, 392, HALO)
+    cv.ellipse(512, 918, 330, 42, SHADOW)
     for _ in range(70):
-        x = rng.uniform(250, 774)
-        y = rng.uniform(600, 780)
-        if ((x - 512) / 310) ** 2 + ((y - 672) / 130) ** 2 < 0.92:
-            r = rng.uniform(2.5, 6)
-            d.ellipse(box(x - r, y - r, x + r, y + r), fill=CRUST_DK)
+        x = rng.range(40, 984)
+        y = rng.range(40, 970)
+        if math.hypot(x - 512, y - 505) < 400:
+            continue
+        cv.circle(x, y, rng.range(2.5, 5.5), (243, 222, 186))
 
+    # ---- legs and shoes (behind loaf, feet peek out below it)
+    for sx in (438, 586):
+        cv.rounded_rect(sx - 34, 800, sx + 34, 892, 26, INK)
+        cv.rounded_rect(sx - 25, 800, sx + 25, 892, 20, TEAL_DARK)
+        cv.ellipse(sx, 900, 66, 30, INK)
+        cv.ellipse(sx, 896, 57, 23, ORANGE)
+        cv.ellipse(sx - 18, 888, 22, 8, (250, 176, 110))
 
-def robot(img):
-    d = ImageDraw.Draw(img)
-    # legs: one planted, one skidding out under the weight
-    capsule(d, (448, 756), (438, 852), 46, TEAL_DK)
-    capsule(d, (576, 756), (652, 838), 46, TEAL_DK)
-    # feet (chunky boots); the skidding one tips up at the toe
-    d.rounded_rectangle(box(368, 842, 508, 896), radius=sc(26),
-                        fill=(150, 84, 52), outline=INK, width=int(sc(6)))
-    d.polygon([(sc(600), sc(856)), (sc(734), sc(832)), (sc(744), sc(868)),
-               (sc(618), sc(894))], fill=(150, 84, 52), outline=INK,
-              width=int(sc(6)))
-    # skid marks
-    for i, yy in enumerate((884, 904, 924)):
-        capsule(d, (700 + i * 16, yy), (792 + i * 16, yy), 6, (170, 108, 66))
-    # body
-    d.rounded_rectangle(box(368, 408, 656, 788), radius=sc(72),
-                        fill=TEAL, outline=INK, width=int(sc(7)))
-    d.rounded_rectangle(box(404, 444, 620, 752), radius=sc(52),
-                        fill=TEAL_LT)
-    # belly panel + rivets + a little heart gauge, pegged at full
-    d.rounded_rectangle(box(440, 560, 584, 724), radius=sc(36),
-                        fill=CREAM, outline=INK, width=int(sc(5)))
-    for x, y in ((392, 436), (632, 436), (392, 760), (632, 760)):
-        d.ellipse(box(x - 9, y - 9, x + 9, y + 9), fill=AMBER, outline=INK,
-                  width=int(sc(4)))
-    hx, hy, hr = 512, 648, 30
-    heart = [(hx, hy + hr * 1.15),
-             (hx - hr * 1.25, hy - hr * 0.1), (hx - hr * 0.62, hy - hr * 0.95),
-             (hx, hy - hr * 0.35), (hx + hr * 0.62, hy - hr * 0.95),
-             (hx + hr * 1.25, hy - hr * 0.1)]
-    d.polygon([(sc(x), sc(y)) for x, y in heart], fill=(214, 84, 74),
-              outline=INK, width=int(sc(5)))
-    # arms: tube limbs from the shoulders, elbows out, reaching forward
-    # under the loaf (the loaf, drawn next, covers the wrists; hands after)
-    for shoulder, elbow, wrist in (((372, 515), (300, 612), (318, 752)),
-                                   ((652, 515), (724, 612), (706, 728))):
-        polyline(d, [shoulder, elbow, wrist], 54, INK)
-        polyline(d, [shoulder, elbow, wrist], 41, TEAL)
-        d.ellipse(box(shoulder[0] - 17, shoulder[1] - 17,
-                      shoulder[0] + 17, shoulder[1] + 17), fill=AMBER,
-                  outline=INK, width=int(sc(4)))
-    # THE flour handprint, square on the chest above the loaf
-    hand = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    hd = ImageDraw.Draw(hand)
-    palm = (512, 512)
-    hd.ellipse(box(palm[0] - 34, palm[1] - 30, palm[0] + 34, palm[1] + 38),
-               fill=FLOUR + (235,))
-    for ang, ln, wd in ((-58, 52, 17), (-30, 64, 18), (-4, 68, 18),
-                        (24, 58, 17), (62, 44, 16)):
-        a = math.radians(ang - 90)
-        tip = (palm[0] + ln * math.cos(a), palm[1] - 18 + ln * math.sin(a))
-        capsule(hd, (palm[0], palm[1] - 16), tip, wd, FLOUR + (235,))
-    img.alpha_composite(hand.filter(ImageFilter.GaussianBlur(sc(1.6))))
-    d = ImageDraw.Draw(img)
-    # neck + head
-    d.rectangle(box(478, 386, 546, 428), fill=TEAL_DK, outline=INK,
-                width=int(sc(5)))
-    for cx in (352, 672):                       # ear knobs
-        d.ellipse(box(cx - 30, 268, cx + 30, 328), fill=AMBER, outline=INK,
-                  width=int(sc(6)))
-        d.ellipse(box(cx - 12, 286, cx + 12, 310), fill=CRUST)
-    d.rounded_rectangle(box(356, 168, 668, 410), radius=sc(84),
-                        fill=ENAMEL, outline=INK, width=int(sc(7)))
+    # ---- arms reaching out and down to cradle the loaf
+    for side in (-1, 1):
+        shoulder = (512 + side * 118, 575)
+        elbow = (512 + side * 238, 655)
+        wrist = (512 + side * 292, 760)
+        path = (bezier(shoulder, (512 + side * 205, 600),
+                       (512 + side * 252, 640), elbow, 16)
+                + bezier(elbow, (512 + side * 272, 705),
+                         (512 + side * 288, 735), wrist, 16)[1:])
+        cv.polyline(path, 78, INK)
+        cv.polyline(path, 60, TEAL)
+        # elbow joint ring
+        cv.circle(elbow[0], elbow[1], 33, TEAL_DARK)
+        cv.circle(elbow[0], elbow[1], 33 - 9, TEAL)
+
+    # ---- body
+    cv.rounded_rect(372, 505, 652, 850, 74, INK)
+    cv.rounded_rect(382, 515, 642, 840, 66, TEAL)
+    # belly panel
+    cv.rounded_rect(430, 545, 594, 700, 52, TEAL_DARK)
+    cv.rounded_rect(439, 554, 585, 691, 45, (122, 196, 186))
+
+    # ---- flour handprint on the chest (palm + splayed fingers + thumb)
+    hx, hy = 508, 602
+    fingers = [(-54, -44, 13), (-21, -60, 14), (14, -58, 14),
+               (50, -40, 12), (-70, 4, 12)]   # dx, dy, radius (last=thumb)
+    for dx, dy, r in fingers:
+        cv.capsule((hx + dx * 0.5, hy - 14), (hx + dx, hy + dy), r * 1.35,
+                   FLOUR)
+    cv.ellipse(hx, hy, 40, 38, FLOUR)
+    # a few flour flecks around the print
+    for _ in range(16):
+        a = rng.range(0, 6.283)
+        d = rng.range(58, 92)
+        cv.circle(hx + d * math.cos(a), hy - 20 + d * math.sin(a) * 0.8,
+                  rng.range(2.5, 5), FLOUR)
+
+    # ---- neck + head
+    cv.rounded_rect(478, 478, 546, 540, 16, INK)
+    cv.rounded_rect(486, 478, 538, 532, 12, TEAL_DARK)
+    # ear knobs
+    for side in (-1, 1):
+        ex = 512 + side * 168
+        cv.circle(ex, 382, 40, INK)
+        cv.circle(ex, 382, 31, ORANGE)
+        cv.circle(ex, 382, 14, ORANGE_DK)
+    # head shell
+    cv.rounded_rect(348, 248, 676, 508, 86, INK)
+    cv.rounded_rect(358, 258, 666, 498, 78, TEAL)
     # face screen
-    d.rounded_rectangle(box(392, 210, 632, 372), radius=sc(58),
-                        fill=SCREEN)
-    # eyes: wide, pupils slid toward the drooping loaf, brows up in triumph
-    for cx in (462, 562):
-        d.ellipse(box(cx - 34, 248, cx + 34, 316), fill=(255, 248, 230))
-        d.ellipse(box(cx - 15, 278, cx + 19, 312), fill=INK)
-        d.ellipse(box(cx - 6, 284, cx + 6, 296), fill=(255, 255, 255))
-        d.arc(box(cx - 38, 222, cx + 38, 262), 200, 340, fill=AMBER,
-              width=int(sc(9)))
-    # wobbly proud grin
-    d.arc(box(472, 300, 552, 362), 15, 165, fill=AMBER, width=int(sc(10)))
-    capsule(d, (472, 330), (460, 318), 9, AMBER)
-    capsule(d, (552, 330), (564, 318), 9, AMBER)
-    # blush
-    for cx in (424, 600):
-        bl = Image.new("RGBA", img.size, (0, 0, 0, 0))
-        ImageDraw.Draw(bl).ellipse(box(cx - 26, 316, cx + 26, 344),
-                                   fill=BLUSH + (150,))
-        img.alpha_composite(bl.filter(ImageFilter.GaussianBlur(sc(4))))
-    d = ImageDraw.Draw(img)
-    # tilted chef hat, flour-dusted, sliding over one ear
-    hat = Image.new("RGBA", (sc(420), sc(300)), (0, 0, 0, 0))
-    hd = ImageDraw.Draw(hat)
-    for cx, cy, r in ((150, 150, 86), (230, 108, 98), (310, 150, 84),
-                      (196, 168, 82), (272, 168, 80)):
-        hd.ellipse([sc(cx - r), sc(cy - r), sc(cx + r), sc(cy + r)],
-                   fill=FLOUR + (255,), outline=INK + (255,), width=int(sc(6)))
-    hd.rounded_rectangle([sc(118), sc(196), sc(344), sc(262)], radius=sc(24),
-                         fill=(240, 228, 204, 255), outline=INK + (255,),
-                         width=int(sc(6)))
-    hat = hat.rotate(11, resample=Image.BICUBIC, expand=True)
-    img.alpha_composite(hat, (sc(512) - hat.width // 2, sc(118) - hat.height // 2))
+    cv.rounded_rect(388, 292, 636, 468, 62, INK)
+    cv.rounded_rect(397, 301, 627, 459, 55, TEAL_DEEP)
+
+    # proud face: raised brows, happy closed-arc eyes, open smile, cheeks
+    for side in (-1, 1):
+        ex = 512 + side * 66
+        cv.arc(ex, 352, 34, 205, 335, 13, (190, 235, 228))   # brow
+        cv.arc(ex, 398, 36, 195, 345, 17, WHITE)             # ∩ eye
+        cv.ellipse(512 + side * 104, 428, 26, 15, CHEEK)     # cheek
+    # proud open grin: thick smile arc with a tongue peeking out
+    cv.arc(512, 406, 36, 22, 158, 15, WHITE)
+    cv.ellipse(512, 449, 19, 12, INK)
+    cv.ellipse(512, 448, 15, 9, (240, 120, 110))
+    # flour smudge on one cheek of the screen
+    cv.ellipse(376, 448, 10, 16, FLOUR, rot=0.4)
+    cv.circle(366, 418, 6, FLOUR)
+
+    # ---- tilted chef hat (rotated -13 degrees about its band centre)
+    pivot = (512, 274)
+    ang = math.radians(-13)
+    puffs = [(428, 210, 66), (512, 172, 82), (596, 210, 66),
+             (470, 192, 70), (554, 192, 70)]
+    puffs_r = []
+    for cx, cy, r in puffs:
+        (rx_, ry_), = rotate_pts([(cx, cy)], pivot, ang)
+        puffs_r.append((rx_, ry_, r))
+    for cx, cy, r in puffs_r:
+        cv.circle(cx, cy, r + 9, INK)
+    for cx, cy, r in puffs_r:
+        cv.circle(cx, cy, r, WHITE)
+        cv.ellipse(cx + r * 0.22, cy + r * 0.30, r * 0.52, r * 0.34,
+                   WHITE, rot=ang)
+    # hat band
+    cv.rounded_rect(398, 234, 626, 300, 30, INK, rot=ang, pivot=pivot)
+    cv.rounded_rect(407, 243, 617, 291, 24, WHITE, rot=ang, pivot=pivot)
+    band_line = rotate_pts([(418, 280), (606, 280)], pivot, ang)
+    cv.capsule(band_line[0], band_line[1], 7, (222, 228, 230))
+
+    # ---- steam curls rising from both ends of the loaf
+    for side in (-1, 1):
+        base_x = 512 + side * 252
+        pts = []
+        for i in range(41):
+            t = i / 40.0
+            y = 676 - t * 224
+            x = base_x + side * (math.sin(t * 5.2) * 30 * (0.35 + t)
+                                 + t * 26)
+            pts.append((x, y))
+        cv.polyline(pts, 30, STEAM_EDGE)
+        cv.polyline(pts, 20, STEAM)
+
+    # ---- the oversized drooping sourdough (wider than the robot)
+    top = bezier((176, 764), (238, 652), (380, 630), (512, 638), 36)
+    top += bezier((512, 638), (644, 630), (786, 652), (848, 764), 36)[1:]
+    right = bezier((848, 764), (864, 822), (838, 858), (768, 860), 20)
+    bottom = bezier((768, 860), (652, 902), (372, 902), (256, 860), 36)
+    left = bezier((256, 860), (186, 858), (160, 822), (176, 764), 20)
+    loaf = top + right[1:] + bottom[1:] + left[1:]
+    # outline: same blob scaled about its centroid
+    cx0, cy0 = 512, 758
+    outline = [(cx0 + (x - cx0) * 1.022, cy0 + (y - cy0) * 1.055)
+               for x, y in loaf]
+    cv.polygon(outline, (122, 64, 24))
+    cv.polygon(loaf, CRUST)
+    # baked shading: darker lower band, golden top dome
+    lower = [(cx0 + (x - cx0) * 0.985, cy0 + (y - cy0) * 0.97 + 26)
+             for x, y in loaf]
+    cv.polygon(lower, CRUST_DK)
+    cv.polygon(loaf, CRUST)  # restore, then lay the dome highlight inside
+    dome = bezier((252, 736), (320, 656), (430, 644), (512, 650), 30)
+    dome += bezier((512, 650), (594, 644), (704, 656), (772, 736), 30)[1:]
+    dome += bezier((772, 736), (640, 700), (384, 700), (252, 736), 30)[1:]
+    cv.polygon(dome, CRUST_HI)
+    # sag crease where the loaf droops over the arms
+    for side in (-1, 1):
+        crease = bezier((512 + side * 300, 726), (512 + side * 322, 780),
+                        (512 + side * 306, 824), (512 + side * 262, 844), 24)
+        cv.polyline(crease, 10, CRUST_DK)
+    # scored slashes: pale diagonal capsules with a dark lip
+    for sx, sy in ((356, 706), (512, 690), (668, 706)):
+        cv.capsule((sx - 37, sy + 22), (sx + 37, sy - 14), 37, CRUST_DK)
+        cv.capsule((sx - 37, sy + 17), (sx + 37, sy - 19), 30, SCORE)
+    # flour dusting on the crust
+    for _ in range(55):
+        x = rng.range(220, 804)
+        y = rng.range(652, 852)
+        # keep specks roughly inside the loaf blob
+        if ((x - 512) / 330.0) ** 2 + ((y - 758) / 112.0) ** 2 > 0.92:
+            continue
+        cv.circle(x, y, rng.range(2.0, 4.6), (252, 238, 214))
+
+    # ---- hands gripping the loaf edges, fingers over the crust
+    for side in (-1, 1):
+        hx2, hy2 = 512 + side * 300, 772
+        cv.circle(hx2, hy2, 47, INK)
+        cv.circle(hx2, hy2, 38, TEAL)
+        for k in range(3):
+            fx = hx2 - side * (6 + k * 4)
+            fy = hy2 - 34 + k * 30
+            cv.capsule((fx, fy), (fx - side * 44, fy + 6), 25, INK)
+            cv.capsule((fx, fy), (fx - side * 44, fy + 6), 17, TEAL)
+        cv.circle(hx2 + side * 10, hy2 - 12, 12, TEAL_PALE)
+
+    # a few flour puffs drifting at the base
+    for px, py, pr in ((196, 902, 20), (238, 918, 14), (828, 902, 20),
+                       (786, 918, 14)):
+        cv.circle(px, py, pr, FLOUR)
+        cv.circle(px + pr, py + 4, pr * 0.7, FLOUR)
 
 
-def hands_and_flour(img):
-    d = ImageDraw.Draw(img)
-    # hands cupped under the loaf's sagging underside, fingertips just
-    # curling up its front — the loaf is resting on them, barely
-    for cx, cy in ((318, 782), (706, 758)):
-        for i in range(3):
-            fx = cx + (i - 1) * 30
-            capsule(d, (fx, cy - 6), (fx, cy - 58), 21, ENAMEL)
-        d.ellipse(box(cx - 48, cy - 34, cx + 48, cy + 42), fill=ENAMEL,
-                  outline=INK, width=int(sc(6)))
-        for i in range(3):
-            fx = cx + (i - 1) * 30
-            capsule(d, (fx, cy - 30), (fx, cy - 56), 21, ENAMEL)
-            d.arc(box(fx - 11, cy - 68, fx + 11, cy - 44), 180, 360,
-                  fill=INK, width=int(sc(4)))
-        for gx in (cx - 15, cx + 15):      # finger separations
-            capsule(d, (gx, cy - 52), (gx, cy - 26), 4, INK)
-    # flour speckles: on the robot, the hat, and drifting in the air
-    rng = random.Random(42)
-    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    ld = ImageDraw.Draw(layer)
-    for _ in range(170):
-        if rng.random() < 0.72:      # clustered on head/body/loaf
-            x = rng.gauss(512, 165)
-            y = rng.uniform(150, 790)
-            r = rng.uniform(2, 7)
-            alpha = rng.randint(90, 225)
-        else:                        # a few drifting motes, kept faint
-            x = rng.uniform(90, 934)
-            y = rng.uniform(90, 860)
-            r = rng.uniform(1.6, 4.2)
-            alpha = rng.randint(45, 110)
-        ld.ellipse(box(x - r, y - r, x + r, y + r), fill=FLOUR + (alpha,))
-    # a dusting handprint smudge on one cheek of the loaf
-    img.alpha_composite(layer)
-    # sparkles of triumph
-    d = ImageDraw.Draw(img)
-    for cx, cy, r in ((196, 300, 30), (828, 300, 30), (238, 470, 20),
-                      (786, 470, 20)):
-        sparkle(d, cx, cy, r, (255, 196, 84))
-    # one bead of effort flying off
-    d.ellipse(box(676, 196, 706, 238), fill=(140, 200, 220), outline=INK,
-              width=int(sc(4)))
-    d.polygon([(sc(676), sc(214)), (sc(691), sc(178)), (sc(706), sc(214))],
-              fill=(140, 200, 220), outline=INK, width=int(sc(4)))
+# ---------------------------------------------------------------- output
+def downsample(buf):
+    """Box-downsample the SS x SS framebuffer to SIZE x SIZE RGB rows."""
+    rows = []
+    stride = W * 3
+    for y in range(SIZE):
+        r0 = (y * SS) * stride
+        r1 = r0 + stride
+        row = bytearray(SIZE * 3)
+        for x in range(SIZE):
+            i = x * SS * 3
+            o = x * 3
+            row[o] = (buf[r0 + i] + buf[r0 + i + 3]
+                      + buf[r1 + i] + buf[r1 + i + 3] + 2) >> 2
+            row[o + 1] = (buf[r0 + i + 1] + buf[r0 + i + 4]
+                          + buf[r1 + i + 1] + buf[r1 + i + 4] + 2) >> 2
+            row[o + 2] = (buf[r0 + i + 2] + buf[r0 + i + 5]
+                          + buf[r1 + i + 2] + buf[r1 + i + 5] + 2) >> 2
+        rows.append(bytes(row))
+    return rows
+
+
+def write_png(path, rows):
+    raw = b"".join(b"\x00" + r for r in rows)
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", SIZE, SIZE, 8, 2,
+                                        0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(raw, 9))
+           + chunk(b"IEND", b""))
+    with open(path, "wb") as f:
+        f.write(png)
+    return len(png)
 
 
 def main():
-    img = Image.new("RGBA", (sc(W), sc(H)), CREAM + (255,))
-    background(img)
-    robot(img)          # body/head; arms end where the loaf will cover them
-    loaf(img)           # oversized loaf in front of the belly
-    hands_and_flour(img)
-    # steam last, curling up either side of the face
-    steam_curl(img, img, 262, 580, 220, 26)
-    steam_curl(img, img, 762, 580, 220, -26)
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "out")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "out"
     os.makedirs(out_dir, exist_ok=True)
-    final = img.convert("RGB").resize((W, H), Image.LANCZOS)
+    cv = Canvas()
+    draw(cv)
+    rows = downsample(cv.buf)
     path = os.path.join(out_dir, "entry.png")
-    final.save(path, "PNG", optimize=True)
-    print(f"wrote {path} ({final.width}x{final.height}, "
-          f"{os.path.getsize(path)} bytes)")
+    size = write_png(path, rows)
+    print(f"wrote {path} ({SIZE}x{SIZE}, {size} bytes)")
 
 
 if __name__ == "__main__":
