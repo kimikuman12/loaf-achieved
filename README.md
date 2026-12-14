@@ -1,8 +1,8 @@
 # Loaf Achieved
 
-[![make.fun](https://img.shields.io/badge/make.fun-u--bryanphan--loaf--achieved--a--flour--dusted--robot--s--fd7d35c7-teal)](https://make.fun)
-[![repo](https://img.shields.io/badge/repo-loaf--achieved-orange)](https://github.com/kimikuman12/loaf-achieved)
-[![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![make.fun](https://make.fun/badge/u-bryanphan-loaf-achieved-a-flour-dusted-robot-s-fd7d35c7.svg)](https://make.fun/bounty/u-bryanphan-loaf-achieved-a-flour-dusted-robot-s-fd7d35c7)
+[![rank](https://make.fun/badge/u-bryanphan-loaf-achieved-a-flour-dusted-robot-s-fd7d35c7/kimikuman12/loaf-achieved/rank.svg)](https://make.fun/bounty/u-bryanphan-loaf-achieved-a-flour-dusted-robot-s-fd7d35c7/leaderboard)
+[![reward](https://make.fun/badge/u-bryanphan-loaf-achieved-a-flour-dusted-robot-s-fd7d35c7/kimikuman12/loaf-achieved/reward.svg)](https://make.fun/bounty/u-bryanphan-loaf-achieved-a-flour-dusted-robot-s-fd7d35c7)
 
 Competition: `u-bryanphan-loaf-achieved-a-flour-dusted-robot-s-fd7d35c7`
 Repo: `loaf-achieved`
